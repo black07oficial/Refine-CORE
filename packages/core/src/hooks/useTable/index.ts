@@ -14,6 +14,7 @@ import {
   setInitialSorters,
   unionFilters,
   unionSorters,
+  type CursorDirection,
 } from "@definitions/table";
 import {
   useGo,
@@ -29,6 +30,7 @@ import type {
   BaseRecord,
   CrudFilter,
   CrudSort,
+  CursorPagination,
   GetListResponse,
   HttpError,
   MetaQuery,
@@ -159,6 +161,11 @@ export type useTableReturnType<
     data: TData[];
     total: number | undefined;
   };
+  cursor: CursorPagination;
+  hasNextPage: boolean;
+  hasPreviousPage: boolean;
+  goToNextPage: () => void;
+  goToPreviousPage: () => void;
 } & UseLoadingOvertimeReturnType;
 
 /**
@@ -215,13 +222,20 @@ export function useTable<
   const isServerSideSortingEnabled =
     (sortersFromProp?.mode || "server") === "server";
   const isPaginationEnabled = pagination?.mode !== "off";
+  const isCursorPaginationEnabled = pagination?.mode === "cursor";
   const prefferedCurrentPage = pagination?.currentPage;
   const prefferedPageSize = pagination?.pageSize;
   const preferredMeta = meta;
 
   // Parse table params from URL if available
-  const { parsedCurrentPage, parsedPageSize, parsedSorter, parsedFilters } =
-    parseTableParams(parsedParams.params?.search ?? "?");
+  const {
+    parsedCurrentPage,
+    parsedPageSize,
+    parsedSorter,
+    parsedFilters,
+    parsedCursor,
+    parsedCursorDirection,
+  } = parseTableParams(parsedParams.params?.search ?? "?");
 
   const preferredInitialFilters = filtersFromProp?.initial;
   const preferredPermanentFilters =
@@ -237,8 +251,20 @@ export function useTable<
   let defaultPageSize: number;
   let defaultSorter: CrudSort[] | undefined;
   let defaultFilter: CrudFilter[] | undefined;
+  let defaultCursor: unknown = undefined;
+  let defaultCursorDirection: CursorDirection = "after";
 
   if (syncWithLocation) {
+    if (isCursorPaginationEnabled) {
+      // Read cursor from parsed params (after/before from URL)
+      if (parsedParams?.params?.after) {
+        defaultCursor = parsedParams.params.after;
+        defaultCursorDirection = "after";
+      } else if (parsedParams?.params?.before) {
+        defaultCursor = parsedParams.params.before;
+        defaultCursorDirection = "before";
+      }
+    }
     defaultCurrentPage =
       parsedParams?.params?.currentPage ||
       parsedCurrentPage ||
@@ -289,6 +315,20 @@ export function useTable<
   const [currentPage, setCurrentPage] = useState<number>(defaultCurrentPage);
   const [pageSize, setPageSize] = useState<number>(defaultPageSize);
 
+  const [cursorState, setCursorState] = useState<{
+    current: unknown;
+    direction: CursorDirection;
+    next: unknown;
+    prev: unknown;
+    history: unknown[];
+  }>({
+    current: defaultCursor,
+    direction: defaultCursorDirection,
+    next: undefined,
+    prev: undefined,
+    history: [],
+  });
+
   const getCurrentQueryParams = (): object => {
     // We get QueryString parameters that are uncontrolled by refine.
     const { sorters, filters, pageSize, current, ...rest } =
@@ -334,23 +374,60 @@ export function useTable<
 
   useEffect(() => {
     if (syncWithLocation) {
+      const shouldSyncPagination =
+        isPaginationEnabled && !isCursorPaginationEnabled;
+      const shouldSyncCursor = isPaginationEnabled && isCursorPaginationEnabled;
+
+      // Build cursor params: ?after=X or ?before=X (explicitly clear both when no cursor)
+      const cursorParams = shouldSyncCursor
+        ? cursorState.current !== undefined
+          ? {
+              after: undefined,
+              before: undefined,
+              [cursorState.direction]: cursorState.current,
+            }
+          : { after: undefined, before: undefined }
+        : {};
+
       go({
         type: "replace",
         options: {
           keepQuery: true,
         },
         query: {
-          ...(isPaginationEnabled ? { pageSize, currentPage } : {}),
+          ...(shouldSyncPagination ? { pageSize, currentPage } : {}),
+          ...cursorParams,
           sorters: differenceWith(sorters, preferredPermanentSorters, isEqual),
           filters: differenceWith(filters, preferredPermanentFilters, isEqual),
         },
       });
     }
-  }, [syncWithLocation, currentPage, pageSize, sorters, filters]);
+  }, [
+    syncWithLocation,
+    currentPage,
+    pageSize,
+    sorters,
+    filters,
+    isCursorPaginationEnabled,
+    cursorState.current,
+    cursorState.direction,
+  ]);
+
+  const cursorMeta = isCursorPaginationEnabled
+    ? {
+        ...combinedMeta,
+        cursor: {
+          current: cursorState.current,
+          direction: cursorState.direction,
+        },
+      }
+    : combinedMeta;
 
   const queryResult = useList<TQueryFnData, TError, TData>({
     resource: identifier,
-    pagination: { currentPage: currentPage, pageSize, mode: pagination?.mode },
+    pagination: isCursorPaginationEnabled
+      ? { pageSize, mode: pagination?.mode }
+      : { currentPage: currentPage, pageSize, mode: pagination?.mode },
     filters: isServerSideFilteringEnabled
       ? unionFilters(preferredPermanentFilters, filters)
       : undefined,
@@ -361,7 +438,7 @@ export function useTable<
     overtimeOptions,
     successNotification,
     errorNotification,
-    meta: combinedMeta,
+    meta: cursorMeta,
     liveMode,
     liveParams,
     onLiveEvent,
@@ -419,6 +496,92 @@ export function useTable<
     [preferredPermanentSorters],
   );
 
+  useEffect(() => {
+    if (isCursorPaginationEnabled && queryResult.query.data) {
+      const response = queryResult.query.data;
+      setCursorState((prev) => ({
+        ...prev,
+        next: response.cursor?.next,
+        prev: response.cursor?.prev,
+      }));
+    }
+  }, [queryResult.query.data, isCursorPaginationEnabled]);
+
+  const goToNextPage = useCallback(() => {
+    if (!isCursorPaginationEnabled) {
+      setCurrentPage((prev) => prev + 1);
+      return;
+    }
+
+    if (cursorState.next) {
+      setCursorState((prev) => ({
+        current: prev.next,
+        direction: "after",
+        history: [...prev.history, prev.current],
+        next: undefined,
+        prev: undefined,
+      }));
+    }
+  }, [isCursorPaginationEnabled, cursorState.next]);
+
+  const goToPreviousPage = useCallback(() => {
+    if (!isCursorPaginationEnabled) {
+      setCurrentPage((prev) => Math.max(1, prev - 1));
+      return;
+    }
+
+    // Prefer API's prev cursor (bidirectional APIs like Stripe, GraphQL)
+    if (cursorState.prev) {
+      setCursorState((prev) => ({
+        current: prev.prev,
+        direction: "before",
+        next: undefined,
+        prev: undefined,
+        history: prev.history,
+      }));
+    } else if (cursorState.history.length > 0) {
+      // Fall back to client history (unidirectional APIs like GitHub)
+      const newHistory = [...cursorState.history];
+      const prevCursor = newHistory.pop();
+      setCursorState({
+        current: prevCursor,
+        direction: "after",
+        next: undefined,
+        prev: undefined,
+        history: newHistory,
+      });
+    } else if (cursorState.current) {
+      // Go to first page by clearing cursor
+      setCursorState({
+        current: undefined,
+        direction: "after",
+        next: undefined,
+        prev: undefined,
+        history: [],
+      });
+    }
+  }, [
+    isCursorPaginationEnabled,
+    cursorState.prev,
+    cursorState.history,
+    cursorState.current,
+  ]);
+
+  const pageCount = pageSize
+    ? Math.ceil((queryResult.result?.total ?? 0) / pageSize)
+    : 1;
+
+  const hasNextPage = isCursorPaginationEnabled
+    ? !!cursorState.next
+    : currentPage < pageCount;
+
+  // Can go to previous page if: has API prev cursor, has history, or has current cursor (can go to first page)
+  const hasPreviousPage = isCursorPaginationEnabled
+    ? Boolean(cursorState.prev) ||
+      cursorState.history.length > 0 ||
+      Boolean(cursorState.current)
+    : currentPage > 1;
+
   return {
     tableQuery: queryResult.query,
     sorters,
@@ -429,14 +592,20 @@ export function useTable<
     setCurrentPage,
     pageSize,
     setPageSize,
-    pageCount: pageSize
-      ? Math.ceil((queryResult.result?.total ?? 0) / pageSize)
-      : 1,
+    pageCount,
     createLinkForSyncWithLocation,
     overtime: queryResult.overtime,
     result: {
       data: queryResult.result?.data || EMPTY_ARRAY,
       total: queryResult.result?.total,
     },
+    cursor: {
+      next: cursorState.next,
+      prev: cursorState.prev,
+    },
+    hasNextPage,
+    hasPreviousPage,
+    goToNextPage,
+    goToPreviousPage,
   };
 }

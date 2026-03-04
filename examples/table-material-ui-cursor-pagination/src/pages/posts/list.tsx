@@ -6,20 +6,13 @@ import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import type { ICommit } from "../../interfaces";
 
 export const PostList: React.FC = () => {
-  const [next, setNext] = React.useState<string | undefined>(undefined);
-  const { dataGridProps, tableQuery: tableQueryResult } = useDataGrid<ICommit>({
-    meta: {
-      cursor: {
-        next,
-      },
-    },
-
+  const { dataGridProps } = useDataGrid<ICommit>({
     pagination: {
+      mode: "cursor",
       pageSize: 5,
     },
+    syncWithLocation: true,
   });
-
-  const { data } = tableQueryResult;
 
   const columns: GridColDef<ICommit>[] = [
     {
@@ -73,14 +66,6 @@ export const PostList: React.FC = () => {
       <DataGrid
         getRowId={(row) => row.sha}
         {...dataGridProps}
-        onPaginationModelChange={(model, details) => {
-          const lastRow = data?.data[data.data.length - 1];
-          const next = lastRow?.commit.committer.date;
-          if (next) {
-            setNext(next);
-          }
-          dataGridProps.onPaginationModelChange?.(model, details);
-        }}
         columns={columns}
       />
     </List>
